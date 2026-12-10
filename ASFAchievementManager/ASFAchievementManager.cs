@@ -1,10 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Composition;
+using System.Threading;
 using System.Threading.Tasks;
 using ArchiSteamFarm.Core;
 using ArchiSteamFarm.Steam;
 using ArchiSteamFarm.Steam.Interaction;
+using ArchiSteamFarm.Storage;
 using ArchiSteamFarm.Plugins.Interfaces;
 using ArchiSteamFarm.Localization;
 using SteamKit2;
@@ -18,7 +20,7 @@ using ArchiSteamFarm.Web.GitHub;
 namespace ASFAchievementManager;
 
 [Export(typeof(IPlugin))]
-internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IASF, IGitHubPluginUpdates {
+internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand, IASF, IGitHubPluginUpdates {
 	private static readonly ConcurrentDictionary<Bot, AchievementHandler> AchievementHandlers = new();
 	public string Name => nameof(ASFAchievementManager);
 	public Version Version => typeof(ASFAchievementManager).Assembly.GetName().Version ?? new Version("0");
@@ -27,17 +29,15 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 
 	public string RepositoryName => "CatPoweredPlugins/ASFAchievementManager";
 
-	public async Task<Uri?> GetTargetReleaseURL(Version asfVersion, string asfVariant, bool asfUpdate, bool stable, bool forced) {
+	public async Task<Uri?> GetTargetReleaseURL(Version asfVersion, string asfVariant, bool asfUpdate, EUpdateChannel updateChannel, bool forced, CancellationToken cancellationToken = default) {
 		ArgumentNullException.ThrowIfNull(asfVersion);
 		ArgumentException.ThrowIfNullOrEmpty(asfVariant);
 
-		if (string.IsNullOrEmpty(RepositoryName)) {
-			ASF.ArchiLogger.LogGenericError(string.Format(CultureInfo.CurrentCulture, Strings.WarningFailedWithError, nameof(RepositoryName)));
-
+		if (asfVersion < new Version(7, 0, 0, 11) || updateChannel == EUpdateChannel.None) {
 			return null;
 		}
 
-		ReleaseResponse? releaseResponse = await GitHubService.GetLatestRelease(RepositoryName, stable).ConfigureAwait(false);
+		ReleaseResponse? releaseResponse = await GitHubService.GetLatestRelease(RepositoryName, updateChannel == EUpdateChannel.Stable, cancellationToken).ConfigureAwait(false);
 
 		if (releaseResponse == null) {
 			return null;
@@ -50,20 +50,20 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 			return null;
 		}
 
-
-		if (Version >= newVersion & !forced) {
+		// Older releases contain an ASF 6 binary, even when an update is forced.
+		if (newVersion < new Version(1, 1, 0, 1) || (!forced && Version >= newVersion)) {
 			ASF.ArchiLogger.LogGenericInfo(string.Format(CultureInfo.CurrentCulture, Strings.PluginUpdateNotFound, Name, Version, newVersion));
 
 			return null;
 		}
 
-		if (releaseResponse.Assets.Count == 0) {
+		if (releaseResponse.Assets.IsEmpty) {
 			ASF.ArchiLogger.LogGenericWarning(string.Format(CultureInfo.CurrentCulture, Strings.PluginUpdateNoAssetFound, Name, Version, newVersion));
 
 			return null;
 		}
 
-		ReleaseAsset? asset = await ((IGitHubPluginUpdates) this).GetTargetReleaseAsset(asfVersion, asfVariant, newVersion, releaseResponse.Assets).ConfigureAwait(false);
+		ReleaseAsset? asset = await ((IGitHubPluginUpdates) this).GetTargetReleaseAsset(asfVersion, asfVariant, newVersion, releaseResponse.Assets, cancellationToken).ConfigureAwait(false);
 
 		if ((asset == null) || !releaseResponse.Assets.Contains(asset)) {
 			ASF.ArchiLogger.LogGenericWarning(string.Format(CultureInfo.CurrentCulture, Strings.PluginUpdateNoAssetFound, Name, Version, newVersion));
@@ -78,12 +78,14 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 
 	private static readonly char[] Separator = [','];
 
-	public Task OnLoaded() {
+	public Task OnLoaded(CancellationToken cancellationToken = default) {
+		cancellationToken.ThrowIfCancellationRequested();
 		ASF.ArchiLogger.LogGenericInfo("ASF Achievement Manager Plugin by Rudokhvist, powered by ginger cats");
 		return Task.CompletedTask;
 	}
 
-	public async Task<string?> OnBotCommand(Bot bot, EAccess access, string message, string[] args, ulong steamID = 0) {
+	public async Task<string?> OnBotCommand(Bot bot, EBotUserAccess access, string message, string[] args, ulong steamID = 0, CancellationToken cancellationToken = default) {
+		cancellationToken.ThrowIfCancellationRequested();
 		switch (args.Length) {
 			case 0:
 				bot.ArchiLogger.LogNullError(null, nameof(args));
@@ -96,20 +98,21 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 				};
 			default:
 				return args[0].ToUpperInvariant() switch {
-					"ALIST" when args.Length > 2 => await ResponseAchievementList(access, steamID, args[1], Utilities.GetArgsAsText(args, 2, ",")).ConfigureAwait(false),
-					"ALIST" => await ResponseAchievementList(access, bot, args[1]).ConfigureAwait(false),
-					"ASET" when args.Length > 3 => await ResponseAchievementSet(access, steamID, args[1], args[2], Utilities.GetArgsAsText(args, 3, ","), true).ConfigureAwait(false),
-					"ASET" when args.Length > 2 => await ResponseAchievementSet(access, bot, args[1], Utilities.GetArgsAsText(args, 2, ","), true).ConfigureAwait(false),
-					"ARESET" when args.Length > 3 => await ResponseAchievementSet(access, steamID, args[1], args[2], Utilities.GetArgsAsText(args, 3, ","), false).ConfigureAwait(false),
-					"ARESET" when args.Length > 2 => await ResponseAchievementSet(access, bot, args[1], Utilities.GetArgsAsText(args, 2, ","), false).ConfigureAwait(false),
+					"ALIST" when args.Length > 2 => await ResponseAchievementList(access, steamID, args[1], Utilities.GetArgsAsText(args, 2, ","), cancellationToken).ConfigureAwait(false),
+					"ALIST" => await ResponseAchievementList(access, bot, args[1], cancellationToken).ConfigureAwait(false),
+					"ASET" when args.Length > 3 => await ResponseAchievementSet(access, steamID, args[1], args[2], Utilities.GetArgsAsText(args, 3, ","), true, cancellationToken).ConfigureAwait(false),
+					"ASET" when args.Length > 2 => await ResponseAchievementSet(access, bot, args[1], Utilities.GetArgsAsText(args, 2, ","), true, cancellationToken).ConfigureAwait(false),
+					"ARESET" when args.Length > 3 => await ResponseAchievementSet(access, steamID, args[1], args[2], Utilities.GetArgsAsText(args, 3, ","), false, cancellationToken).ConfigureAwait(false),
+					"ARESET" when args.Length > 2 => await ResponseAchievementSet(access, bot, args[1], Utilities.GetArgsAsText(args, 2, ","), false, cancellationToken).ConfigureAwait(false),
 					_ => null,
 				};
 		}
 	}
 
-	public Task OnBotSteamCallbacksInit(Bot bot, CallbackManager callbackManager) => Task.CompletedTask;
+	public Task OnBotSteamCallbacksInit(Bot bot, CallbackManager callbackManager, CancellationToken cancellationToken = default) => Task.CompletedTask;
 
-	public Task<IReadOnlyCollection<ClientMsgHandler>?> OnBotSteamHandlersInit(Bot bot) {
+	public Task<IReadOnlyCollection<ClientMsgHandler>?> OnBotSteamHandlersInit(Bot bot, CancellationToken cancellationToken = default) {
+		cancellationToken.ThrowIfCancellationRequested();
 		AchievementHandler currentBotAchievementHandler = new();
 		_ = AchievementHandlers.TryAdd(bot, currentBotAchievementHandler);
 		return Task.FromResult<IReadOnlyCollection<ClientMsgHandler>?>([currentBotAchievementHandler]);
@@ -117,8 +120,8 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 
 	//Responses
 
-	private static async Task<string?> ResponseAchievementList(EAccess access, Bot bot, string appids) {
-		if (access < EAccess.Master) {
+	private static async Task<string?> ResponseAchievementList(EBotUserAccess access, Bot bot, string appids, CancellationToken cancellationToken = default) {
+		if (access < EBotUserAccess.Master) {
 			return null;
 		}
 
@@ -144,7 +147,7 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 			}
 
 
-			IList<string> results = await Utilities.InParallel(gamesToGetAchievements.Select(appID => Task.Run(() => achievementHandler.GetAchievements(bot, appID)))).ConfigureAwait(false);
+			IList<string> results = await Utilities.InParallel(gamesToGetAchievements.Select(appID => Task.Run(() => achievementHandler.GetAchievements(bot, appID, cancellationToken), cancellationToken)), cancellationToken).ConfigureAwait(false);
 
 			List<string> responses = new(results.Where(result => !string.IsNullOrEmpty(result)));
 
@@ -157,7 +160,7 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 
 	}
 
-	private static async Task<string?> ResponseAchievementList(EAccess access, ulong steamID, string botNames, string appids) {
+	private static async Task<string?> ResponseAchievementList(EBotUserAccess access, ulong steamID, string botNames, string appids, CancellationToken cancellationToken = default) {
 
 		HashSet<Bot>? bots = Bot.GetBots(botNames);
 
@@ -165,7 +168,7 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 			return Commands.FormatStaticResponse(string.Format(CultureInfo.CurrentCulture, Strings.BotNotFound, botNames));
 		}
 
-		IList<string?> results = await Utilities.InParallel(bots.Select(bot => ResponseAchievementList(Commands.GetProxyAccess(bot, access, steamID), bot, appids))).ConfigureAwait(false);
+		IList<string?> results = await Utilities.InParallel(bots.Select(bot => ResponseAchievementList(Commands.GetProxyAccess(bot, access, steamID), bot, appids, cancellationToken)), cancellationToken).ConfigureAwait(false);
 
 		List<string?> responses = new(results.Where(result => !string.IsNullOrEmpty(result)));
 
@@ -173,8 +176,8 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 	}
 
 
-	private static async Task<string?> ResponseAchievementSet(EAccess access, Bot bot, string appid, string achievementNumbers, bool set = true) {
-		if (access < EAccess.Master) {
+	private static async Task<string?> ResponseAchievementSet(EBotUserAccess access, Bot bot, string appid, string achievementNumbers, bool set = true, CancellationToken cancellationToken = default) {
+		if (access < EBotUserAccess.Master) {
 			return null;
 		}
 
@@ -210,10 +213,10 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 				return bot.Commands.FormatBotResponse(string.Format(CultureInfo.CurrentCulture, Strings.ErrorIsEmpty, "Achievements list"));
 			}
 		}
-		return bot.Commands.FormatBotResponse(await Task.Run(() => achievementHandler.SetAchievements(bot, appId, achievements, set)).ConfigureAwait(false));
+		return bot.Commands.FormatBotResponse(await Task.Run(() => achievementHandler.SetAchievements(bot, appId, achievements, set, cancellationToken), cancellationToken).ConfigureAwait(false));
 	}
 
-	private static async Task<string?> ResponseAchievementSet(EAccess access, ulong steamID, string botNames, string appid, string achievementNumbers, bool set = true) {
+	private static async Task<string?> ResponseAchievementSet(EBotUserAccess access, ulong steamID, string botNames, string appid, string achievementNumbers, bool set = true, CancellationToken cancellationToken = default) {
 
 		HashSet<Bot>? bots = Bot.GetBots(botNames);
 
@@ -221,14 +224,15 @@ internal sealed class ASFAchievementManager : IBotSteamClient, IBotCommand2, IAS
 			return Commands.FormatStaticResponse(string.Format(CultureInfo.CurrentCulture, Strings.BotNotFound, botNames));
 		}
 
-		IList<string?> results = await Utilities.InParallel(bots.Select(bot => ResponseAchievementSet(Commands.GetProxyAccess(bot, access, steamID), bot, appid, achievementNumbers, set))).ConfigureAwait(false);
+		IList<string?> results = await Utilities.InParallel(bots.Select(bot => ResponseAchievementSet(Commands.GetProxyAccess(bot, access, steamID), bot, appid, achievementNumbers, set, cancellationToken)), cancellationToken).ConfigureAwait(false);
 
 		List<string?> responses = new(results.Where(result => !string.IsNullOrEmpty(result)));
 
 		return responses.Count > 0 ? string.Join(Environment.NewLine, responses) : null;
 	}
 
-	public Task OnASFInit(IReadOnlyDictionary<string, JsonElement>? additionalConfigProperties = null) {
+	public Task OnASFInit(IReadOnlyDictionary<string, JsonElement>? additionalConfigProperties = null, CancellationToken cancellationToken = default) {
+		cancellationToken.ThrowIfCancellationRequested();
 		if (additionalConfigProperties != null) {
 			foreach (KeyValuePair<string, JsonElement> configProperty in additionalConfigProperties) {
 				switch (configProperty.Key) {

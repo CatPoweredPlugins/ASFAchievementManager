@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using ArchiSteamFarm.Core;
 using ArchiSteamFarm.Steam;
@@ -201,12 +202,14 @@ public sealed class AchievementHandler : ClientMsgHandler {
 
 	//Endpoints
 
-	internal async Task<string> GetAchievements(Bot bot, ulong gameID) {
+	internal async Task<string> GetAchievements(Bot bot, ulong gameID, CancellationToken cancellationToken = default) {
+		cancellationToken.ThrowIfCancellationRequested();
+
 		if (!Client.IsConnected) {
 			return Strings.BotNotConnected;
 		}
 
-		GetAchievementsCallback? response = await GetAchievementsResponse(bot, gameID).ConfigureAwait(false);
+		GetAchievementsCallback? response = await GetAchievementsResponse(bot, gameID, cancellationToken).ConfigureAwait(false);
 
 		if (response == null || response.Response == null || !response.Success) {
 			return "Can't retrieve achievements for " + gameID.ToString(CultureInfo.CurrentCulture);
@@ -228,14 +231,16 @@ public sealed class AchievementHandler : ClientMsgHandler {
 		return responses.Count > 0 ? "\u200B\nAchievements for " + gameID.ToString(CultureInfo.CurrentCulture) + ":\n" + string.Join(Environment.NewLine, responses) : "Can't retrieve achievements for " + gameID.ToString(CultureInfo.CurrentCulture);
 	}
 
-	internal async Task<string> SetAchievements(Bot bot, uint appId, HashSet<uint> achievements, bool set = true) {
+	internal async Task<string> SetAchievements(Bot bot, uint appId, HashSet<uint> achievements, bool set = true, CancellationToken cancellationToken = default) {
+		cancellationToken.ThrowIfCancellationRequested();
+
 		if (!Client.IsConnected) {
 			return Strings.BotNotConnected;
 		}
 
 		List<string> responses = [];
 
-		GetAchievementsCallback? response = await GetAchievementsResponse(bot, appId).ConfigureAwait(false);
+		GetAchievementsCallback? response = await GetAchievementsResponse(bot, appId, cancellationToken).ConfigureAwait(false);
 		if (response == null) {
 			bot.ArchiLogger.LogNullError(response);
 			return "Can't retrieve achievements for " + appId.ToString(CultureInfo.CurrentCulture);
@@ -302,15 +307,18 @@ public sealed class AchievementHandler : ClientMsgHandler {
 			}
 		};
 		request.Body.stats.AddRange(statsToSet);
+		cancellationToken.ThrowIfCancellationRequested();
 		Client.Send(request);
 
-		SetAchievementsCallback setResponse = await new AsyncJob<SetAchievementsCallback>(Client, request.SourceJobID).ToLongRunningTask().ConfigureAwait(false);
+		SetAchievementsCallback setResponse = await new AsyncJob<SetAchievementsCallback>(Client, request.SourceJobID).ToLongRunningTask().WaitAsync(cancellationToken).ConfigureAwait(false);
 
 		responses.Add((setResponse?.Success ?? false) ? Strings.Success : Strings.WarningFailed);
 		return "\u200B\n" + string.Join(Environment.NewLine, responses);
 	}
 
-	private async Task<GetAchievementsCallback?> GetAchievementsResponse(Bot bot, ulong gameID) {
+	private async Task<GetAchievementsCallback?> GetAchievementsResponse(Bot bot, ulong gameID, CancellationToken cancellationToken = default) {
+		cancellationToken.ThrowIfCancellationRequested();
+
 		if (!Client.IsConnected) {
 			return null;
 		}
@@ -323,8 +331,9 @@ public sealed class AchievementHandler : ClientMsgHandler {
 			}
 		};
 
+		cancellationToken.ThrowIfCancellationRequested();
 		Client.Send(request);
 
-		return await new AsyncJob<GetAchievementsCallback>(Client, request.SourceJobID).ToLongRunningTask().ConfigureAwait(false);
+		return await new AsyncJob<GetAchievementsCallback>(Client, request.SourceJobID).ToLongRunningTask().WaitAsync(cancellationToken).ConfigureAwait(false);
 	}
 }
